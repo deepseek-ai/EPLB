@@ -1,3 +1,5 @@
+from ctypes import c_float
+from heapq import heappop, heappush
 from typing import Tuple
 
 import torch
@@ -25,6 +27,29 @@ def balanced_packing(weight: torch.Tensor, num_packs: int) -> Tuple[torch.Tensor
         return pack_index, rank_in_pack
 
     indices = weight.float().sort(-1, descending=True).indices.cpu()
+    if (weight.device.type == "cpu" and weight.dtype == torch.float32
+            and weight.numel() and torch.isfinite(weight).all()):
+        placements, ranks = [], []
+        for order, loads in zip(indices.tolist(), weight.tolist()):
+            # The pack index breaks ties in the same order as the linear scan.
+            heap = [(0.0, p) for p in range(num_packs)]
+            counts = [0] * num_packs
+            placement = [0] * num_groups
+            rank = [0] * num_groups
+            for group in order:
+                total, pack = heappop(heap)
+                placement[group] = pack
+                rank[group] = counts[pack]
+                counts[pack] += 1
+                if counts[pack] < groups_per_pack:
+                    # Round each update as in the original float32 accumulation.
+                    total = c_float(total + loads[group]).value
+                    heappush(heap, (total, pack))
+            placements.append(placement)
+            ranks.append(rank)
+        return (torch.tensor(placements, dtype=torch.int64, device="cpu"),
+                torch.tensor(ranks, dtype=torch.int64, device="cpu"))
+
     pack_index = torch.full_like(weight, fill_value=-1, dtype=torch.int64, device='cpu')
     rank_in_pack = torch.full_like(pack_index, fill_value=-1)
     for i in range(num_layers):
